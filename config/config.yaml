@@ -1,0 +1,265 @@
+# ============================================================================
+#  Конфигурация прогнозно-аналитической системы
+#  «Обращения граждан: прогноз числа обращений по категориям и районам»
+#
+#  Все параметры пайплайна задаются здесь. Секреты (app token Socrata) —
+#  только через переменные окружения, см. .env.example
+# ============================================================================
+
+project:
+  name: civic311-forecast
+  random_seed: 42            # фиксация случайного зерна: обучение воспроизводимо
+  timezone: America/New_York
+
+# ---------------------------------------------------------------------------
+# Хранилище: DuckDB, три слоя внутри одного файла БД
+#   raw     — данные как пришли из источника, без изменений
+#   staging — очищенные и типизированные
+#   mart    — витрина признаков, готовая для обучения и инференса
+# ---------------------------------------------------------------------------
+storage:
+  database_path: data/civic311.duckdb
+  schemas:
+    raw: raw
+    staging: staging
+    mart: mart
+    service: service        # журнал загрузок, реестр моделей, мониторинг
+
+# ---------------------------------------------------------------------------
+# Предметная область: что именно прогнозируем
+# ---------------------------------------------------------------------------
+target:
+  # Целевая переменная: число обращений в сутки по паре «категория × район»
+  grain: [complaint_group, borough]
+  frequency: D
+  horizon_days: 7            # горизонт прогноза
+  # Районы Нью-Йорка (boroughs)
+  boroughs:
+    - BRONX
+    - BROOKLYN
+    - MANHATTAN
+    - QUEENS
+    - STATEN ISLAND
+  # Укрупнённые группы обращений. Сырых complaint_type более 200, большинство
+  # редкие — ряд по ним почти пуассоновский с множеством нулей. Группируем
+  # в 6 категорий, покрывающих основную массу обращений.
+  complaint_groups:
+    heating:
+      title: Отопление и горячая вода
+      brigade_size: 12       # обращений на одну бригаду в смену
+      match:
+        - HEAT/HOT WATER
+        - HEATING
+        - HEAT
+    noise:
+      title: Шум
+      brigade_size: 25
+      match:
+        - NOISE - RESIDENTIAL
+        - NOISE - STREET/SIDEWALK
+        - NOISE - COMMERCIAL
+        - NOISE - VEHICLE
+        - NOISE
+        - NOISE - PARK
+    street_condition:
+      title: Состояние улиц и дорог
+      brigade_size: 8
+      match:
+        - STREET CONDITION
+        - STREET LIGHT CONDITION
+        - SIDEWALK CONDITION
+        - POTHOLE
+        - TRAFFIC SIGNAL CONDITION
+    water_leak:
+      title: Протечки и водоснабжение
+      brigade_size: 6
+      match:
+        - WATER SYSTEM
+        - WATER LEAK
+        - PLUMBING
+        - SEWER
+    sanitation:
+      title: Санитария и вывоз мусора
+      brigade_size: 15
+      match:
+        - UNSANITARY CONDITION
+        - DIRTY CONDITIONS
+        - MISSED COLLECTION
+        - SANITATION CONDITION
+        - RODENT
+    parking:
+      title: Нарушения парковки
+      brigade_size: 20
+      match:
+        - ILLEGAL PARKING
+        - BLOCKED DRIVEWAY
+        - DERELICT VEHICLE
+
+# ---------------------------------------------------------------------------
+# Формирование признаков
+# ---------------------------------------------------------------------------
+features:
+  lags: [1, 2, 3, 7, 14, 21, 28]
+  rolling_windows: [7, 14, 28]
+  weather_lags: [1, 2]
+  text:
+    enabled: true
+    method: tfidf            # tfidf | hashing
+    max_features: 300
+    n_components: 12         # размерность после TruncatedSVD
+    min_df: 5
+  # Поля, которые ЗАПРЕЩЕНО использовать как признаки: заполняются после
+  # обработки обращения => утечка целевой переменной.
+  # Список проверяется автоматически в src/features/leakage.py
+  forbidden_source_columns:
+    - closed_date
+    - status
+    - resolution_description
+    - resolution_action_updated_date
+    - due_date
+  selection:
+    enabled: true
+    method: permutation      # permutation | model_gain
+    top_k: 60
+
+# ---------------------------------------------------------------------------
+# Валидация: расширяющееся окно с учётом временного порядка
+# ---------------------------------------------------------------------------
+validation:
+  scheme: expanding_window
+  n_splits: 5
+  test_size_days: 28
+  gap_days: 0
+  holdout_days: 56           # отложенная выборка, не участвует в подборе
+  metrics: [MAE, RMSE, MAPE, sMAPE]
+  primary_metric: MAE
+
+# ---------------------------------------------------------------------------
+# Модели. Базовая обязательна, остальные — разных классов.
+# ---------------------------------------------------------------------------
+models:
+  baseline_seasonal_naive:
+    enabled: true
+    class: baseline
+    season_length: 7         # «столько же, сколько в этот день недели неделю назад»
+
+  ridge:
+    enabled: true
+    class: linear
+    params:
+      alpha: 1.0
+
+  lightgbm:
+    enabled: true
+    class: gradient_boosting
+    params:
+      objective: poisson     # счётные данные
+      n_estimators: 600
+      learning_rate: 0.05
+      num_leaves: 63
+      min_child_samples: 30
+      subsample: 0.9
+      subsample_freq: 1
+      colsample_bytree: 0.8
+      reg_lambda: 1.0
+      verbose: -1
+
+  sarimax:
+    enabled: true            # требует statsmodels; на больших сетках медленный
+    class: statistical
+    params:
+      order: [2, 0, 1]
+      seasonal_order: [1, 0, 1, 7]
+      exog: [temp_mean, precipitation_sum, is_weekend]
+
+# ---------------------------------------------------------------------------
+# Интерпретируемость моделей
+# ---------------------------------------------------------------------------
+explainability:
+  enabled: true
+  methods: [model_gain, permutation_importance, shap]
+  pdp_features: [temp_mean, temp_delta_1d, lag_7, dow, heating_season_day]
+  period_comparison:
+    - {name: Зима, months: [12, 1, 2]}
+    - {name: Лето, months: [6, 7, 8]}
+  shap_sample_size: 3000
+
+# ---------------------------------------------------------------------------
+# Мониторинг качества модели и переобучение
+# ---------------------------------------------------------------------------
+monitoring:
+  enabled: true
+  drift:
+    methods: [psi, ks]
+    # Эталон берётся за ТОТ ЖЕ календарный период прошлых лет, а не за
+    # предшествующие полгода. На сезонных данных скользящий эталон даёт
+    # сплошные ложные срабатывания: ноябрь всегда «дрейфует» относительно
+    # лета, хотя ничего не сломалось. Вопрос, на который отвечает
+    # мониторинг, — «этот ноябрь не такой, как предыдущие ноябри?»
+    reference_mode: seasonal        # seasonal | rolling
+    reference_window_days: 180      # используется только при rolling
+    # Допуск вокруг той же даты прошлых лет. Намеренно узкий: при ±21 дне
+    # эталон для ноябрьского окна растягивается с октября по декабрь,
+    # а для отопления это совершенно разные режимы, и PSI растёт
+    # на одной только ширине эталона.
+    seasonal_window_days: 7
+    seasonal_years_back: 3
+    current_window_days: 28
+    psi_warning: 0.10        # 0.1-0.25 — умеренный дрейф
+    psi_alert: 0.25          # > 0.25 — существенный дрейф
+    ks_pvalue_alert: 0.01
+    # Детерминированные календарные признаки из мониторинга исключаются:
+    # они известны заранее на любую дату, их изменение — это ход календаря,
+    # а не изменение данных, и сигналом о проблеме служить не может.
+    exclude_features:
+      - month
+      - day_of_year
+      - day_of_month
+      - week_of_year
+      - dow
+      - is_weekend
+      - is_month_start
+      - is_month_end
+      - is_holiday
+      - is_day_before_holiday
+      - is_day_after_holiday
+      - heating_season_day
+      - in_heating_season
+      - year_sin_1
+      - year_cos_1
+      - year_sin_2
+      - year_cos_2
+      - week_sin
+      - week_cos
+      - horizon
+      - group_code
+      - borough_code
+  quality:
+    rolling_window_days: 28
+    # Правило запуска переобучения:
+    # переобучение запускается, если выполнено ЛЮБОЕ из условий
+    retrain_rules:
+      mae_degradation_pct: 20      # MAE на факте хуже валидационного на 20%+
+      drift_features_share: 0.30   # у 30%+ признаков PSI выше alert
+      # Порог по сегменту откалиброван на эталонном периоде, когда система
+      # работает штатно: там худшая категория даёт около 37% признаков
+      # в тревоге — это фоновый уровень от межгодовой изменчивости погоды.
+      # Порог поставлен выше фона, чтобы ловить аварии, а не сезон.
+      segment_drift_share: 0.45    # у 45%+ признаков ОДНОЙ категории — тревога
+      max_model_age_days: 30       # модель старше 30 дней
+  promotion:
+    # Правило вывода новой версии в эксплуатацию
+    min_improvement_pct: 2.0       # новая версия лучше текущей минимум на 2%
+    require_holdout_check: true
+    # Правило отката
+    rollback_degradation_pct: 15   # откат, если новая версия хуже на 15%+
+
+# ---------------------------------------------------------------------------
+# Дашборд
+# ---------------------------------------------------------------------------
+dashboard:
+  title: Прогноз обращений граждан
+  refresh_minutes: 60
+  default_group: heating
+  default_borough: BRONX
+  history_days: 120

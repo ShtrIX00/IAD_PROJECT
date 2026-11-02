@@ -1,0 +1,112 @@
+# ============================================================================
+#  Источники данных
+#
+#  Два РАЗНОРОДНЫХ источника, один из них со слабоструктурированными
+#  данными.
+#
+#  Разнородность обеспечена:
+#    * nyc311   — Socrata SODA API, журнал событий, свободный текст, геоданные
+#    * weather  — REST API метеосервиса, числовые временные ряды
+#  Различаются и способ получения (SoQL-запросы против обычных GET-параметров),
+#  и формат представления (полуструктурированные записи против плотных рядов).
+# ============================================================================
+
+nyc311:
+  name: NYC Open Data — 311 Service Requests
+  kind: socrata
+  structured: false                   # содержит слабоструктурированные данные
+  base_url: https://data.cityofnewyork.us/resource/erm2-nwe9.json
+  dataset_id: erm2-nwe9
+  # Токен не обязателен, но поднимает лимит частоты запросов.
+  # Передаётся через переменную окружения SOCRATA_APP_TOKEN
+  app_token_env: SOCRATA_APP_TOKEN
+  page_size: 50000                    # максимум Socrata для одного запроса
+  max_pages_per_run: 400              # предохранитель от бесконечной пагинации
+  # Поле, по которому ведётся инкрементальная загрузка
+  watermark_column: created_date
+  # Поле-ключ для идемпотентности (дедупликация при повторном запуске)
+  primary_key: unique_key
+  # Поля, запрашиваемые из API. Поля с утечкой (closed_date, status,
+  # resolution_description) забираются СОЗНАТЕЛЬНО: они нужны для анализа
+  # и для демонстрации проверки на утечку, но помечены как запрещённые
+  # к использованию в признаках (см. config.yaml -> features.forbidden)
+  select_columns:
+    - unique_key
+    - created_date
+    - closed_date
+    - agency
+    - agency_name
+    - complaint_type
+    - descriptor
+    - status
+    - resolution_description
+    - borough
+    - incident_zip
+    - incident_address
+    - latitude
+    - longitude
+    - open_data_channel_type
+    - community_board
+  history_start: "2019-01-01"         # глубина выгрузки при первом запуске
+  retry:
+    max_attempts: 5
+    backoff_seconds: 2.0
+    backoff_multiplier: 2.0
+    timeout_seconds: 120
+    retry_on_status: [429, 500, 502, 503, 504]
+
+weather:
+  name: Open-Meteo — архив наблюдений и прогноз
+  kind: rest
+  structured: true
+  archive_url: https://archive-api.open-meteo.com/v1/archive
+  forecast_url: https://api.open-meteo.com/v1/forecast
+  # Координаты центров районов Нью-Йорка.
+  # Погода тянется по каждому району отдельно: разница между Статен-Айлендом
+  # и Бронксом по снегу и температуре заметная.
+  locations:
+    BRONX:         {latitude: 40.8448, longitude: -73.8648}
+    BROOKLYN:      {latitude: 40.6782, longitude: -73.9442}
+    MANHATTAN:     {latitude: 40.7831, longitude: -73.9712}
+    QUEENS:        {latitude: 40.7282, longitude: -73.7949}
+    STATEN ISLAND: {latitude: 40.5795, longitude: -74.1502}
+  daily_variables:
+    - temperature_2m_max
+    - temperature_2m_min
+    - temperature_2m_mean
+    - apparent_temperature_min
+    - precipitation_sum
+    - rain_sum
+    - snowfall_sum
+    - windspeed_10m_max
+    - windgusts_10m_max
+  forecast_days: 16
+  watermark_column: date
+  primary_key: [date, borough]
+  retry:
+    max_attempts: 5
+    backoff_seconds: 2.0
+    backoff_multiplier: 2.0
+    timeout_seconds: 60
+    retry_on_status: [429, 500, 502, 503, 504]
+
+# ---------------------------------------------------------------------------
+# Синтетический режим.
+#
+# Нужен в двух случаях:
+#   1) демонстрация и тесты без доступа к сети (офлайн-разработка);
+#   2) проверка системы мониторинга: генератор умеет намеренно вносить
+#      сдвиг распределения, чтобы показать срабатывание детектора дрейфа.
+#
+# ---------------------------------------------------------------------------
+synthetic:
+  enabled_by_default: false
+  history_days: 1460                  # 4 года истории
+  seed: 42
+  inject_drift:
+    enabled: false
+    start_days_ago: 45
+    # Сценарий: имитация аварии в теплосети — обращения по отоплению
+    # растут в 2.5 раза на протяжении полутора месяцев.
+    group: heating
+    multiplier: 2.5

@@ -1,0 +1,22 @@
+# Данные и артефакты: в репозиторий не попадают
+data/
+artifacts/
+logs/
+*.duckdb
+*.duckdb.wal
+*.pkl
+
+# Секреты
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ipynb_checkpoints/
+.ruff_cache/
+
+# Системное
+.DS_Store
