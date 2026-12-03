@@ -1,0 +1,30 @@
+services:
+  pipeline:
+    build: .
+    container_name: civic311-pipeline
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./artifacts:/app/artifacts
+      - ./logs:/app/logs
+    # По умолчанию — демонстрационный прогон без обращения к внешним API.
+    # Для боевого режима замените на: python -m src.cli run-all
+    command: python -m src.cli run-all --synthetic --history-days 1095
+
+  dashboard:
+    build: .
+    container_name: civic311-dashboard
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./artifacts:/app/artifacts
+    ports:
+      - "8501:8501"
+    depends_on:
+      pipeline:
+        condition: service_completed_successfully
+    command: >
+      python -m streamlit run src/dashboard/app.py
+      --server.port 8501 --server.address 0.0.0.0
